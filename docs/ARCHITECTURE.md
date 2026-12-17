@@ -22,65 +22,37 @@ fully isolated from each other via Postgres schema-per-tenant (django-tenants).
 
 ## 2. High-Level Architecture
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                           INTERNET / ISP NETWORK                     │
-└────────────────┬─────────────────────────────────────┬───────────────┘
-                 │                                     │
-    ┌────────────▼────────────┐           ┌────────────▼────────────┐
-    │   End-user device       │           │   ISP staff browser     │
-    │  (hotspot client)       │           │  (admin dashboard)      │
-    └────────────┬────────────┘           └────────────┬────────────┘
-                 │                                     │
-    ┌────────────▼────────────────────────────────────▼────────────┐
-    │                      NGINX (reverse proxy)                    │
-    │  /portal/* /payments/* /vouchers/* /sessions/*  →  FastAPI   │
-    │  everything else                                →  Django     │
-    │  X-Tenant-Schema header injected from subdomain              │
-    └──────────────────┬───────────────────────────────────────────┘
-                       │
-         ┌─────────────┴────────────┐
-         │                          │
-┌────────▼────────┐       ┌────────▼────────┐
-│  FastAPI        │       │  Django         │
-│  Captive Portal │       │  Control Plane  │
-│  (port 8001)    │       │  (port 8000)    │
-│                 │       │                 │
-│  - Splash page  │       │  - Tenant CRUD  │
-│  - STK Push     │       │  - Network mgmt │
-│  - Voucher redeem       │  - Portal admin │
-│  - Session poll │       │  - Billing      │
-└────────┬────────┘       │  - Subscriber   │
-         │                │    management   │
-         │                └────────┬────────┘
-         │                         │
-         └──────────┬──────────────┘
-                    │
-         ┌──────────▼──────────┐
-         │   PostgreSQL        │
-         │   + TimescaleDB     │
-         │                     │
-         │  public schema:     │
-         │  tenants, users     │
-         │                     │
-         │  <isp_schema>:      │
-         │  portal, billing,   │
-         │  network, radius,   │
-         │  subscribers        │
-         └──────────┬──────────┘
-                    │
-         ┌──────────▼──────────┐      ┌─────────────────┐
-         │   FreeRADIUS        │      │   Redis          │
-         │   (AAA)             │      │   - Celery broker│
-         │                     │      │   - Session cache│
-         │  radcheck (both     │      └─────────────────┘
-         │  vouchers AND       │
-         │  PPPoE subscribers) │      ┌─────────────────┐
-         │  radreply           │      │   Celery Workers │
-         │  radacct            │      │   - SNMP polling │
-         └─────────────────────┘      │   - Billing cron │
-                                      │   - Suspend jobs │
-                                      └─────────────────┘
+```mermaid
+flowchart TB
+    EU["End-user device<br/>hotspot client"] --> NAS["ISP router / NAS<br/>e.g. MikroTik"]
+    NAS -- "redirect to splash" --> NG
+    STAFF["ISP staff browser<br/>admin dashboard"] --> NG
+
+    NG["Nginx reverse proxy<br/>subdomain sets X-Tenant-Schema"]
+    NG -- "/portal /payments /vouchers<br/>/sessions /health" --> FP["FastAPI captive portal :8001<br/>splash, STK Push, voucher redeem,<br/>session poll, rate limited"]
+    NG -- "everything else" --> DJ["Django control plane :8000<br/>tenants, network, portal admin,<br/>billing, subscribers"]
+
+    FP --> PG
+    DJ --> PG
+    subgraph PG["PostgreSQL 16 + TimescaleDB"]
+        PUB[("public schema<br/>tenants, domains, super-admins")]
+        TEN[("one schema per ISP<br/>portal, billing, network,<br/>radius, subscribers")]
+        RDB[("radius database<br/>radcheck, radreply, radacct")]
+    end
+
+    DJ -- "radius_service" --> RDB
+    FP -- "voucher credentials" --> RDB
+    NAS <-- "RADIUS auth + accounting<br/>UDP 1812 / 1813" --> FR["FreeRADIUS<br/>SQL backend"]
+    FR --> RDB
+
+    RD[("Redis 7<br/>broker, cache")]
+    DJ --> RD
+    BEAT["Celery Beat<br/>DatabaseScheduler"] --> RD
+    RD --> CW["Celery workers<br/>SNMP polling, invoices,<br/>reminders, suspensions"]
+    CW --> TEN
+    CW -- "SNMP GET" --> DEV["Network devices"]
+    FP --> MP["M-Pesa Daraja<br/>STK Push"]
+    CW --> MP
 ```
 
 ---
@@ -126,6 +98,35 @@ user authenticated on network → session tracked.
 - FastAPI captive portal: splash, STK Push, voucher redeem, session poll
 - Celery: M-Pesa callback processing, voucher expiry sweep
 
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Hotspot user
+    participant N as Router / NAS
+    participant P as FastAPI portal
+    participant M as M-Pesa Daraja
+    participant C as Celery worker
+    participant R as FreeRADIUS
+
+    U->>N: Joins WiFi, opens a page
+    N-->>U: Redirect to splash page (tenant from Host)
+    U->>P: Choose voucher plan, enter phone
+    P->>P: Create pending Payment
+    P->>M: STK Push
+    M-->>U: PIN prompt
+    M->>P: Payment callback
+    P->>C: process_voucher_payment_callback
+    C->>C: Issue active Voucher
+    U->>P: Poll session status, get voucher code
+    U->>P: Redeem voucher
+    P->>R: Write radcheck + radreply, voucher marked used
+    P-->>U: JWT scoped to tenant and voucher
+    U->>N: Log in
+    N->>R: Access-Request
+    R-->>N: Access-Accept + rate limit
+    N->>R: Accounting start / interim / stop (radacct)
+```
+
 ---
 
 ## 6. Subsystem 2 — LAN / Network Management
@@ -141,6 +142,17 @@ status + bandwidth snapshots written to DB → dashboard shows uptime/bandwidth.
 **Key services**:
 - Celery Beat: `poll_all_tenants` → `poll_tenant_devices` → `poll_single_device`
 - Management command: `python manage.py poll_devices [--tenant x]`
+
+```mermaid
+flowchart LR
+    B["Celery Beat<br/>every 5 min"] --> A["poll_all_tenants"]
+    A --> T["poll_tenant_devices<br/>per ISP schema"]
+    T --> D["poll_single_device<br/>per device"]
+    D -- "SNMP GET sysUpTime,<br/>ifInOctets, ifOutOctets" --> DEV["Router / switch / AP / ONT"]
+    D --> UE[("UptimeEvent<br/>up / down transitions")]
+    D --> BW[("BandwidthSnapshot<br/>TimescaleDB hypertable")]
+    UE --> AL["Alerts"]
+```
 
 ---
 
@@ -164,6 +176,19 @@ M-Pesa STK Push collects payment → on non-payment, account suspended
 - Suspend/reactivate: toggle `radcheck` record disabled flag or move user out of active group
 - Celery Beat: monthly invoice generation, overdue detection, auto-suspend after grace period
 - IPAM: lightweight IP pool model to assign/release static IPs
+
+**Subscriber billing lifecycle**:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: Subscription activated, radcheck + radreply written
+    Active --> Invoiced: 06:00 daily, generate_invoices_for_all_tenants
+    Invoiced --> Active: M-Pesa payment received
+    Invoiced --> Reminded: 08:00 daily, send_payment_reminders_for_all_tenants
+    Reminded --> Active: Payment received
+    Reminded --> Suspended: 09:00 daily, check_overdue_for_all_tenants after grace period
+    Suspended --> Active: Payment received, RADIUS credentials re-enabled
+```
 
 **What it does NOT include (out of scope for now)**:
 - OLT/GPON port provisioning (vendor-specific, e.g. Huawei MA5800 API)
@@ -195,3 +220,9 @@ M-Pesa STK Push collects payment → on non-payment, account suspended
 - Postgres on managed RDS/CloudSQL
 - Redis on managed ElastiCache/MemoryStore
 - FreeRADIUS on dedicated VM or container with UDP load balancing
+
+---
+
+## 10. CI/CD
+
+No CI/CD workflow is configured yet. The test suite runs with `pytest` (see `pytest.ini`). A pipeline for this repo would follow the same shape as the other projects: lint and test against PostgreSQL/TimescaleDB and Redis service containers, then build the `django`, `portal` and `freeradius` images.
